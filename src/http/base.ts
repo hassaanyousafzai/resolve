@@ -18,6 +18,12 @@ export function database() {
   if (!process.env.DATABASE_URL) throw Error("Missing database configuration");
   return (pool ??= drizzle(
     postgres(process.env.DATABASE_URL, {
+      ...(process.env.SUPABASE_CA_BASE64 && {
+        ssl: {
+          ca: Buffer.from(process.env.SUPABASE_CA_BASE64, "base64").toString("utf8"),
+          rejectUnauthorized: true,
+        },
+      }),
       max: 6,
       prepare: false,
       idle_timeout: 20,

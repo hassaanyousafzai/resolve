@@ -214,6 +214,7 @@ This is a synthetic assessment environment. Anyone with access can switch into a
 | Production server settings | Value |
 |---|---|
 | DATABASE_URL | Restricted Supabase runtime connection |
+| SUPABASE_CA_BASE64 | Base64 of the Supabase public root certificate PEM for TLS verification. Omit local sslrootcert file paths from the hosted connection URL. |
 | APP_ORIGIN | Exact canonical HTTPS origin with no path or trailing slash |
 | SESSION_SECRET, SESSION_TTL_SECONDS | Independent random secret from openssl rand -hex 32 and 3600 seconds |
 | DEMO_FIXTURE | Smoke UUID first, unused evaluator fixture for handoff |
