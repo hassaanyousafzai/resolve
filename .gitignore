@@ -1,0 +1,16 @@
+node_modules/
+.next/
+.env*
+!.env.example
+.pgdata/
+*.tsbuildinfo
+next-env.d.ts
+test-results/
+playwright-report/
+coverage/
+.DS_Store
+*.log
+.vercel/
+
+/OUTPOST-DRAFT.md
+/Resolve-Codex-Plan.md

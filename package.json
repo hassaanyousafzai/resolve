@@ -1,0 +1,65 @@
+{
+  "name": "resolve",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": "24.x"
+  },
+  "dependencies": {
+    "@ai-sdk/google": "4.0.141",
+    "@fontsource-variable/inter": "5.3.2",
+    "@tanstack/react-query": "5.108.7",
+    "ai": "7.1.7",
+    "clsx": "2.1.1",
+    "drizzle-orm": "0.45.4",
+    "lucide-react": "1.93.0",
+    "next": "16.5.2",
+    "postgres": "4.3.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwind-merge": "3.7.3",
+    "tw-animate-css": "1.5.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "@tailwindcss/postcss": "4.3.5",
+    "@types/node": "24.19.5",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "drizzle-kit": "0.31.11",
+    "eslint": "9.39.5",
+    "eslint-config-next": "16.5.2",
+    "prettier": "3.10.3",
+    "tailwindcss": "4.3.5",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  },
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src tests",
+    "db:local": "docker compose --env-file .env.local up -d --wait",
+    "db:stop": "docker compose --env-file .env.local stop",
+    "db:generate": "drizzle-kit generate",
+    "migrate": "tsx --env-file-if-exists=.env.local src/db/cli.ts migrate",
+    "seed": "tsx --env-file-if-exists=.env.local src/db/cli.ts seed",
+    "test": "node --env-file-if-exists=.env.local node_modules/vitest/vitest.mjs run --no-file-parallelism tests/*.test.ts",
+    "test:e2e": "playwright test",
+    "db:inspect": "tsx --env-file-if-exists=.env.local src/db/cli.ts inspect",
+    "agent:live": "tsx --env-file-if-exists=.env.local src/agent/live.ts",
+    "test:api": "node --env-file-if-exists=.env.local node_modules/vitest/vitest.mjs run tests/http/api.test.ts",
+    "test:api:live": "RESOLVE_LIVE=1 npm run test:api",
+    "db:examples": "tsx --env-file-if-exists=.env.local src/db/cli.ts examples",
+    "test:e2e:live": "RESOLVE_LIVE=1 playwright test",
+    "test:regression": "bash scripts/regression.sh"
+  },
+  "overrides": {
+    "@esbuild-kit/core-utils": {
+      "esbuild": "0.28.2"
+    }
+  }
+}
