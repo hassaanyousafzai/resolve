@@ -120,6 +120,7 @@ async function facts(
   const {
     id,
     reference,
+    product,
     currency,
     totalCents,
     paidCents,
@@ -131,6 +132,7 @@ async function facts(
   return {
     id,
     reference,
+    product,
     customerId,
     currency,
     totalCents,

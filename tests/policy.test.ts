@@ -8,6 +8,7 @@ import {
 const order: Facts = {
   id: "o",
   reference: 1041,
+  product: "Desk mat",
   customerId: "A",
   paidCents: 2500,
   totalCents: 2500,
@@ -179,4 +180,16 @@ it.each([
     decision: "REQUIRE_APPROVAL",
     proposal: null,
   }),
+);
+
+it.each(["Refund", "Refund my order", "Please refund the order."])(
+  "an unselected order cannot become an executable proposal from ambiguous text %s",
+  (message) => {
+    expect(
+      evaluate({ ...auth, ...unconfirmed, message }, order, refund),
+    ).toMatchObject({
+      decision: "REQUIRE_APPROVAL",
+      proposal: null,
+    });
+  },
 );

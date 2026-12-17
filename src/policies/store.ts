@@ -1,10 +1,11 @@
 import type { orders, requests } from "../db/schema";
 export const AUTO_REFUND_LIMIT = 2500;
-export const POLICY_VERSION = "usd-full-v1";
+export const POLICY_VERSION = "usd-full-v2";
 export type Facts = Pick<
   typeof orders.$inferSelect,
   | "id"
   | "reference"
+  | "product"
   | "customerId"
   | "currency"
   | "totalCents"

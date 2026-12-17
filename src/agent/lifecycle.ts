@@ -120,23 +120,58 @@ export async function begin(
         .where(
           and(
             eq(requests.customerId, customerId),
-            eq(runs.provider, "google"),
+            sql`${runs.provider} in ('google', 'policy')`,
             sql`${runs.createdAt} > clock_timestamp() - interval '1 minute'`,
           ),
         );
       if (usage.count >= perMinute) throw new LimitExceeded();
     }
+    // HTTP admission already holds the customer row. Only identical, explicitly
+    // confirmed refunds can wait on an existing inference. Never share authority.
+    const [leader] =
+      perMinute !== undefined && order && body.confirmation?.action === "refund"
+        ? await tx
+            .select({ id: requests.id })
+            .from(requests)
+            .innerJoin(runs, eq(runs.requestId, requests.id))
+            .where(
+              and(
+                eq(requests.customerId, customerId),
+                eq(requests.selectedOrderId, order.id),
+                eq(requests.fingerprint, fingerprint),
+                eq(requests.status, "processing"),
+                eq(runs.provider, "google"),
+                eq(runs.status, "running"),
+                sql`${runs.deadlineAt}>clock_timestamp()`,
+              ),
+            )
+            .limit(1)
+        : [];
     const [run] = await tx
       .insert(runs)
       .values({
         requestId: request.id,
-        provider: model === "demo-example" ? "example" : "google",
-        model,
+        provider: leader
+          ? "policy"
+          : model === "demo-example"
+            ? "example"
+            : "google",
+        model: leader ? "concurrent-refund-check" : model,
         deadlineAt: sql`clock_timestamp()+${timeoutMs} * interval '1 millisecond'`,
       })
       .returning();
+    if (leader)
+      await tx.insert(audit).values({
+        createdAt: sql`clock_timestamp()`,
+        actor: "system",
+        actorId: run.id,
+        requestId: request.id,
+        event: "refund.concurrent",
+        details: { priorRequestId: leader.id },
+      });
     return {
       ctx: { customerId, requestId: request.id, runId: run.id },
+      leaderId: leader?.id,
       replay: false,
       body,
     };

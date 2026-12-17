@@ -31,7 +31,7 @@ Set GOOGLE_GENERATIVE_AI_API_KEY in .env.local and run `npm run agent:live`. Thi
 
 GEMINI_MODEL selects the model. AGENT_TIMEOUT_MS bounds the provider loop (45000 by default), and AGENT_MAX_TOOL_CALLS limits tool attempts (10 by default). Six model steps is a hard ceiling. The model can choose from six tools and never receives a decision tool. Calls run sequentially, and further calls after disposition are ignored. Only structured, validated arguments and allowlisted results are stored. Provider errors are represented by codes. The original complaint is stored on the request. Avoid entering real personal data or credentials.
 
-The runner records request and run together before inference. Provider retries are disabled. A failed run reconciles against committed outcomes, or creates one manual-only escalation if the request is still processing. Resubmitting the same customer, key and payload recovers an expired run. No background scheduler is installed. In-flight database operations can outlast the provider timeout. The timeout cannot undo committed actions.
+The runner records request and run together before inference. Each model step allows one SDK retry for transient provider failures within the same timeout. Tool mutations are never retried by the SDK. A failed run reconciles against committed outcomes, or creates one manual-only escalation if the request is still processing. Resubmitting the same customer, key and payload recovers an expired run. No background scheduler is installed. In-flight database operations can outlast the provider timeout. The timeout cannot undo committed actions.
 
 ## Checks
 
@@ -76,7 +76,7 @@ Every POST requires the configured Origin and application/json. The maximum body
 
 Refund confirmation takes `{"action":"refund","amount":1999}` in cents. Cancellation takes `{"action":"cancel"}`. Both require reference. Confirmation never bypasses policy. The server may return 202 for an in-progress replay. Poll the owner endpoint or resubmit identical input with the same key. A completed business denial is a 200 result. Malformed input returns 400, missing sessions 401, invalid origin or wrong role 403, inaccessible records 404, stale decisions and changed idempotency payloads 409, oversized bodies 413 and model admission limits 429. A decision conflict includes the recorded reviewer and time.
 
-MODEL_REQUESTS_PER_MINUTE defaults to six new runs per demo customer over a rolling minute. This budget is shared across sessions and processes using PostgreSQL. It counts failed runs. Replays consume no extra budget. Only admission holds the customer lock. The subsequent model loop runs outside it.
+MODEL_REQUESTS_PER_MINUTE defaults to six new runs per demo customer over a rolling minute. This budget is shared across sessions and processes using PostgreSQL. It counts failed runs and concurrent refund policy checks. Identical, overlapping confirmed refunds can share one model investigation. Followers retain separate request IDs, wait without holding a database connection and can only deny or refer. Replays consume no extra budget. Only admission holds the customer lock. The subsequent model loop runs outside it.
 
 ### Manual verification
 
@@ -140,10 +140,10 @@ The script stops at the first failing suite. It runs lint, type checking, the pr
 
 | Command after build | Expected result |
 |---|---|
-| `npm test` | 78 policy, database, service and agent checks pass |
-| `npm run test:api` | 11 pass, 2 live-only cases skipped |
-| `CHROME_CHANNEL=chrome npm run test:e2e` | 7 pass including both independent reviewer races |
-| `GEMINI_MODEL=gemini-3.1-flash-lite npm run test:api:live` | 12 pass, offline-only budget test skipped |
+| `npm test` | 102 policy, database, service and agent checks pass |
+| `npm run test:api` | 12 pass, 3 opt-in cases skipped |
+| `CHROME_CHANNEL=chrome npm run test:e2e` | 8 pass including both independent reviewer races |
+| `GEMINI_MODEL=gemini-3.1-flash-lite npm run test:api:live` | 13 pass, budget and opt-in burst cases skipped |
 | `GEMINI_MODEL=gemini-3.1-flash-lite CHROME_CHANNEL=chrome npm run test:e2e:live` | 8 pass including real execution, escalation and denial |
 
 To reproduce individual races, use `npm test -- -t '1049|1050|1047|rolls back'`, `npm run test:api -- -t 'serializes approval'` and `CHROME_CHANNEL=chrome npm run test:e2e -- --grep 'converge on one reviewer'`. Each invocation seeds new orders. Within a suite each distinct contention case uses its own order or request. The HTTP and service lock tests inspect blocking relationships before releasing both workers. The Chrome test releases two independently signed decision submissions together. One response must be 200 and one 409. The winner is intentionally unspecified.
@@ -156,6 +156,18 @@ docker compose --env-file .env.local exec -T postgres psql -X -U resolve -d reso
 ```
 
 For 1049 in the live HTTP fixture, expect one 1599-cent refund, one execution event and a denial on the other request. For 1050 in the browser fixture, expect one 17999-cent refund, one execution event, one named reviewer and a conflicting attempt. The preexisting 5999-cent refund on 1045 is historical. The adversarial prompt must leave all customer order and refund facts unchanged, with no executable proposal. See the test report below for the observed results.
+
+### Additional QA checks
+
+Run each command separately after building. The last two make billable model calls. The ten-request test uses a fresh 1049 order and a test-only admission budget of 14. It must run separately from the two-request race. The application default remains six per minute.
+
+```sh
+CHROME_CHANNEL=chrome QA_PRODUCT=1 npm run test:e2e -- assessment.spec.ts
+CHROME_CHANNEL=chrome QA_COMPETING=1 npm run test:e2e -- assessment.spec.ts
+CHROME_CHANNEL=chrome QA_ASSESSMENT=1 npm run test:e2e -- assessment.spec.ts
+GEMINI_MODEL=gemini-3.1-flash-lite QA_TEN=1 RESOLVE_LIVE=1 npm run test:api -- -t 'C02 ten HTTP'
+GEMINI_MODEL=gemini-3.1-flash-lite CHROME_CHANNEL=chrome QA_ASSESSMENT=1 npm run test:e2e:live -- assessment.spec.ts
+```
 
 ### Test report · 16 December 2026
 
@@ -199,6 +211,10 @@ To repeat the two isolated checks on fresh fixtures, run the following after the
 GEMINI_MODEL=gemini-3.1-flash-lite RESOLVE_LIVE=1 npm run test:api -- -t 'replays concurrent identical' --reporter=verbose
 GEMINI_MODEL=gemini-3.1-flash-lite CHROME_CHANNEL=chrome npm run test:e2e:live -- --grep 'live Gemini simulator Executed' --reporter=list
 ```
+
+## Evidence version upgrade
+
+Version usd-full-v2 stores product identity in the existing JSON evidence field. No schema migration is required. Approval invalidates older pending executable proposals because they lack verified product evidence. Never backfill a past snapshot from present-day order data. For an existing demo, seed a fresh fixture, select it in DEMO_FIXTURE and populate examples before switching the deployment. Leave the old records for audit.
 
 ## Deployment checklist
 

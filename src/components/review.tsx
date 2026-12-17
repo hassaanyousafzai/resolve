@@ -1,4 +1,4 @@
-import { AUTO_REFUND_LIMIT } from "@/policies/store";
+import { AUTO_REFUND_LIMIT, POLICY_VERSION } from "@/policies/store";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -318,9 +318,12 @@ function CasePanel({
   const saved = (p?.evidence as { order?: Record<string, unknown> } | null)
     ?.order;
   const changed =
-    saved &&
-    o &&
-    Object.entries(o).some(([k, v]) => k in saved && saved[k] !== v);
+    !manual &&
+    (!saved ||
+      !o ||
+      p?.policyVersion !== POLICY_VERSION ||
+      saved.product !== o.product ||
+      Object.entries(o).some(([k, v]) => k in saved && saved[k] !== v));
   const conflict =
     mutation.error instanceof ApiError && mutation.error.status === 409;
   const policy = p?.reason ?? r.reason;
@@ -475,7 +478,15 @@ function CasePanel({
           </p>
           {changed && !manual && (
             <p role="alert">
-              Order facts changed. Approval will recheck the saved proposal.
+              Order evidence changed. Approval will recheck the saved proposal.
+              {typeof saved?.product === "string" &&
+                saved.product !== o?.product && (
+                  <>
+                    {" "}
+                    Original product: {saved.product}. Current product:{" "}
+                    {o?.product}.
+                  </>
+                )}
             </p>
           )}
           {manual ? (
@@ -563,8 +574,12 @@ function CasePanel({
         </summary>
         {r.runs.map((run) => (
           <p key={run.id}>
-            {run.provider === "example" ? "Walkthrough example" : run.model} ·{" "}
-            {human(run.status)} {run.failureCode && human(run.failureCode)}
+            {run.provider === "example"
+              ? "Walkthrough example"
+              : run.provider === "policy"
+                ? "Concurrent refund policy check"
+                : run.model}{" "}
+            · {human(run.status)} {run.failureCode && human(run.failureCode)}
           </p>
         ))}
         {!r.trace.length && <p>No tool calls recorded.</p>}

@@ -28,7 +28,8 @@ export const tools = {
     inputSchema: schemas.get_order,
   }),
   list_customer_orders: tool({
-    description: "List up to five owned orders after an optional cursor.",
+    description:
+      "Summarize up to five owned orders including payment, return and refund state. Use for multi-order inquiries. Ask for one order via escalation before any action.",
     inputSchema: schemas.list_customer_orders,
   }),
   check_refund_eligibility: tool({
@@ -71,8 +72,12 @@ export async function invoke(
         reference: orders.reference,
         product: orders.product,
         fulfillment: orders.fulfillment,
+        payment: orders.payment,
+        verifiedReturn: orders.verifiedReturn,
+        refunded: sql<boolean>`${refunds.id} is not null`,
       })
       .from(orders)
+      .leftJoin(refunds, eq(refunds.orderId, orders.id))
       .where(and(owned, gt(orders.reference, call.input.cursor ?? 0)))
       .orderBy(orders.reference)
       .limit(6);

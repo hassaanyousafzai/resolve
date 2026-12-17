@@ -312,3 +312,197 @@ it("recovers when PostgreSQL rejects trace completion after the refund committed
     await sql`drop function ${sql(trigger)}()`;
   }
 });
+
+it("a late provider response after timeout recovery cannot add a successful tool to a failed run", async () => {
+  const body = submission();
+  const result = await runAgent(
+    db,
+    customer,
+    body,
+    failureTransport(async () => {
+      const [r] =
+        await sql`select g.id as run,r.id as request from agent_runs g join support_requests r on r.id=g.request_id where r.customer_id=${customer} and r.idempotency_key=${body.key}`;
+      await sql`update agent_runs set deadline_at=clock_timestamp()-interval '1 second' where id=${r.run}`;
+      await reconcile(
+        db,
+        { customerId: customer, requestId: r.request, runId: r.run },
+        "replay",
+      );
+      return response(fn("request_refund", { reference: 1041, amount: 1999 }));
+    }),
+  );
+  expect(result.status).toBe("pending_review");
+  expect(
+    await sql`select action from escalations where request_id=${result.requestId}`,
+  ).toEqual([{ action: null }]);
+  expect(
+    await sql`select id from refunds where request_id=${result.requestId}`,
+  ).toHaveLength(0);
+  expect(
+    await sql`select t.tool,t.status from tool_calls t join agent_runs r on r.id=t.run_id where r.id=${result.runId} and t.created_at>r.ended_at and t.status='completed'`,
+  ).toEqual([]);
+});
+
+it.runIf(process.env.RESOLVE_LIVE === "1")(
+  "live Gemini cancels only a confirmed unpaid order and records its trace",
+  async () => {
+    const fresh = randomUUID();
+    await seed(db, fresh);
+    const [owner] =
+      await sql`select id from customers where fixture=${fresh} and name='A'`;
+    const request = {
+      key: randomUUID(),
+      reference: 1046,
+      message: "Cancel order 1046",
+      confirmation: { action: "cancel" as const },
+    };
+    const result = await runAgent(db, owner.id, request);
+    const replay = await runAgent(db, owner.id, request);
+    expect(replay.requestId).toBe(result.requestId);
+    const runs = await sql`select g.status,g.failure_code,g.provider,g.model,
+    (select array_agg(tool order by sequence) from tool_calls where run_id=g.id and status='completed' and ended_at is not null) tools
+    from agent_runs g where request_id=${result.requestId}`;
+    console.log({ fixture: fresh, runs });
+    expect(runs).toEqual([
+      expect.objectContaining({
+        provider: "google",
+        status: "completed",
+        tools: expect.arrayContaining(["request_cancellation"]),
+      }),
+    ]);
+    expect(result.status).toBe("executed");
+    expect(
+      await sql`select o.fulfillment,o.payment_follow_up,o.cancelled_at is not null as cancelled,
+  (select count(*)::int from refunds where order_id=o.id) refunds,
+  (select count(*)::int from audit_logs where request_id=${result.requestId} and event='cancel.executed') executions
+  from orders o where o.customer_id=${owner.id} and o.reference=1046`,
+    ).toEqual([
+      {
+        fulfillment: "cancelled",
+        payment_follow_up: false,
+        cancelled: true,
+        refunds: 0,
+        executions: 1,
+      },
+    ]);
+  },
+  65000,
+);
+
+it("A11 repeated identical mutation in one model turn executes once", async () => {
+  const tag = randomUUID();
+  await seed(db, tag);
+  const [owner] =
+    await sql`select id from customers where fixture=${tag} and name='A'`;
+  const refund = () => fn("request_refund", { reference: 1049, amount: 1599 });
+  const result = await runAgent(
+    db,
+    owner.id,
+    {
+      ...submission("Refund order 1049"),
+      reference: 1049,
+      confirmation: { action: "refund", amount: 1599 },
+    },
+    failureTransport(async () => response(refund(), refund())),
+  );
+  expect(result.status).toBe("executed");
+  expect(
+    await sql`select amount_cents from refunds where request_id=${result.requestId}`,
+  ).toEqual([{ amount_cents: 1599 }]);
+  expect(
+    await sql`select status,failure_code from tool_calls where run_id=${result.runId} order by sequence`,
+  ).toEqual([
+    { status: "completed", failure_code: null },
+    { status: "failed", failure_code: "AFTER_TERMINAL" },
+  ]);
+});
+
+it.each(["refund", "outage"])(
+  "concurrent confirmations share only inference on %s",
+  async (mode) => {
+    const tag = randomUUID();
+    await seed(db, tag);
+    const [owner] =
+      await sql`select id from customers where fixture=${tag} and name='A'`;
+    const body = () => ({
+      ...submission("Refund order 1049"),
+      reference: 1049,
+      confirmation: { action: "refund" as const, amount: 1599 },
+    });
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => (release = resolve));
+    let calls = 0;
+    const transport = failureTransport(async () => {
+      calls++;
+      await barrier;
+      if (mode === "outage") throw Error("offline");
+      return response(fn("request_refund", { reference: 1049, amount: 1599 }));
+    });
+    const entries = Array.from({ length: 4 }, body);
+    const work = Promise.all(
+      entries.map((entry) => runAgent(db, owner.id, entry, transport, 4)),
+    );
+    try {
+      await expect
+        .poll(
+          async () =>
+            (
+              await sql`select count(*)::int n from support_requests where customer_id=${owner.id} and selected_order_id=(select id from orders where customer_id=${owner.id} and reference=1049)`
+            )[0].n,
+        )
+        .toBe(4);
+      expect(calls).toBe(1);
+      await expect(
+        runAgent(db, owner.id, body(), transport, 4),
+      ).rejects.toThrow();
+    } finally {
+      release();
+    }
+    const results = await work;
+    expect(new Set(results.map((x) => x.requestId)).size).toBe(4);
+    expect(calls).toBe(1);
+    expect(results.map((r) => r.status).sort()).toEqual(
+      mode === "refund"
+        ? ["denied", "denied", "denied", "executed"]
+        : Array(4).fill("pending_review"),
+    );
+    expect(
+      await sql`select id from escalations where customer_id=${owner.id} and action is not null`,
+    ).toHaveLength(0);
+    expect(
+      await sql`select g.id from agent_runs g join support_requests r on r.id=g.request_id join audit_logs l on l.request_id=r.id where r.customer_id=${owner.id} and g.provider='policy' and l.event='refund.concurrent'`,
+    ).toHaveLength(3);
+    expect(
+      (await runAgent(db, owner.id, entries[0], transport, 4)).requestId,
+    ).toBe(results[0].requestId);
+    expect(calls).toBe(1);
+  },
+  12000,
+);
+
+it("retries a transient provider throttle before invoking a tool", async () => {
+  let attempts = 0;
+  const result = await runAgent(
+    db,
+    customer,
+    submission("Replace my mat"),
+    failureTransport(async () => {
+      if (++attempts === 1)
+        return Response.json(
+          {
+            error: {
+              code: 429,
+              message: "throttled",
+              status: "RESOURCE_EXHAUSTED",
+            },
+          },
+          { status: 429, headers: { "retry-after": "1" } },
+        );
+      return response(fn("escalate_to_human", { reason: "replacement" }));
+    }),
+  );
+  expect(attempts).toBe(2);
+  expect(
+    await sql`select tool,status from tool_calls where run_id=${result.runId}`,
+  ).toEqual([{ tool: "escalate_to_human", status: "completed" }]);
+}, 10000);

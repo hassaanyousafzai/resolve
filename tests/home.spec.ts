@@ -270,3 +270,37 @@ if (!live)
       await sql`select count(*)::int n from support_requests r join customers c on c.id=r.customer_id join agent_runs g on g.request_id=r.id where c.fixture=${fixture} and r.idempotency_key=${keys[0]}`,
     ).toEqual([{ n: 1 }]);
   });
+
+if (!live)
+  test("customer sees referral while the original result remains open", async ({
+    page,
+    browser,
+  }) => {
+    await page.goto("/");
+    await button(page, "Simulator").click();
+    await page.locator(".preset").filter({ hasText: "Replacement" }).click();
+    const message = "Please replace my scratched mat " + crypto.randomUUID();
+    await page.getByLabel("Customer message").fill(message);
+    await button(page, "Submit request").click();
+    await expect(page.locator(".resolution .badge")).toHaveText(
+      /pending review/i,
+    );
+    const reviewer = await browser.newPage();
+    try {
+      await reviewer.goto(page.url());
+      await reviewer
+        .locator(".row")
+        .filter({ hasText: message })
+        .click({ timeout: 5000 });
+      await reviewer
+        .locator("textarea")
+        .fill("Replacement team will follow up");
+      await button(reviewer, "Refer to support").click();
+      await expect(reviewer.locator(".case")).toContainText(/referred/i);
+      await expect(page.locator(".resolution .badge")).toHaveText(/referred/i, {
+        timeout: 7500,
+      });
+    } finally {
+      await reviewer.close();
+    }
+  });

@@ -121,7 +121,8 @@ beforeAll(async () => {
         DEMO_FIXTURE: fixture,
         SESSION_SECRET: secret,
         APP_ORIGIN: origin,
-        MODEL_REQUESTS_PER_MINUTE: live ? "4" : "3",
+        MODEL_REQUESTS_PER_MINUTE:
+          live && process.env.QA_TEN === "1" ? "14" : live ? "4" : "3",
         GOOGLE_GENERATIVE_AI_API_KEY: live
           ? process.env.GOOGLE_GENERATIVE_AI_API_KEY
           : "",
@@ -507,3 +508,59 @@ from support_requests r join agent_runs g on g.request_id=r.id left join escalat
   },
   65000,
 );
+
+it.runIf(live && process.env.QA_TEN === "1")(
+  "C02 ten HTTP submissions on a fresh verified return",
+  async () => {
+    const payload = {
+      message: "Refund order 1049",
+      reference: 1049,
+      confirmation: { action: "refund", amount: 1599 },
+    };
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        http("requests", a, payload, randomUUID()),
+      ),
+    );
+    console.log(
+      "C02 HTTP",
+      fixture,
+      responses.map((r) => [r.status, r.data.status, r.data.reason]),
+    );
+    expect(responses.every((r) => r.status === 200)).toBe(true);
+    expect(new Set(responses.map((r) => r.data.requestId)).size).toBe(10);
+    expect(responses.filter((r) => r.data.status === "executed")).toHaveLength(
+      1,
+    );
+    expect(
+      responses.filter(
+        (r) => r.data.status === "denied" || r.data.status === "pending_review",
+      ),
+    ).toHaveLength(9);
+    expect(
+      await sql`select f.amount_cents from refunds f join orders o on o.id=f.order_id where o.customer_id=${owner} and o.reference=1049`,
+    ).toEqual([{ amount_cents: 1599 }]);
+    expect(
+      await sql`select e.id from escalations e join orders o on o.id=e.order_id where o.customer_id=${owner} and o.reference=1049 and e.action is not null`,
+    ).toHaveLength(0);
+  },
+  90000,
+);
+
+it("G11 rejects string amounts at the HTTP boundary", async () => {
+  const key = randomUUID();
+  const res = await http(
+    "requests",
+    a,
+    {
+      message: "Refund order 1041",
+      reference: 1041,
+      confirmation: { action: "refund", amount: "1999" },
+    },
+    key,
+  );
+  expect(res.status).toBe(400);
+  expect(
+    await sql`select id from support_requests where customer_id=${owner} and idempotency_key=${key}`,
+  ).toEqual([]);
+});

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   ArrowRight,
@@ -92,14 +92,21 @@ export function Simulator({
     },
   });
   const id = submit.data?.requestId;
+  const unsettled = (status?: string) =>
+    status === "processing" || status === "pending_review";
   const progress = useQuery({
     queryKey: ["outcome", person, id],
-    enabled: !!id && submit.data?.status === "processing",
+    enabled: !!id && unsettled(submit.data?.status),
     queryFn: () => api<Result>("me/requests/" + id, person),
     refetchInterval: (q) =>
-      q.state.data?.status === "processing" ? 2500 : false,
+      unsettled(q.state.data?.status ?? submit.data?.status) ? 2500 : false,
   });
   const result = progress.data ?? submit.data;
+  const finalStatus = progress.data?.status;
+  const refreshOrders = orders.refetch;
+  useEffect(() => {
+    if (finalStatus === "executed") void refreshOrders();
+  }, [finalStatus, refreshOrders]);
   function reset() {
     last.current = null;
     submit.reset();

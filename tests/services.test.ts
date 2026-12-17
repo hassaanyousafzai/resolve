@@ -474,3 +474,190 @@ it("manual tool selection cannot reopen an unambiguous confirmed repeat refund",
   ).toMatchObject({ status: "pending_review", outcome: { proposal: null } });
   expect(await f.state()).toMatchObject({ refunds: 1, executions: 1 });
 });
+
+it("independent review proposals on the same 1050 cannot both execute", async () => {
+  const f = await fresh(1050);
+  const x = await f.pending(),
+    y = await f.pending();
+  expect(x.eid).not.toBe(y.eid);
+  const results = await race(
+    "orders",
+    f.id,
+    () => decide(a, alice, x.eid, { decision: "approve" }),
+    () => decide(b, bob, y.eid, { decision: "approve" }),
+  );
+  expect(results.map((r) => r.decision).sort()).toEqual([
+    "approved",
+    "invalidated",
+  ]);
+  expect(await f.state()).toMatchObject({ refunds: 1, executions: 1 });
+  expect(
+    await sql`select e.status, r.status as outcome, f.amount_cents
+    from escalations e join support_requests r on r.id=e.request_id
+    left join refunds f on f.request_id=r.id where e.order_id=${f.id} order by e.status`,
+  ).toEqual([
+    { status: "approved", outcome: "executed", amount_cents: 17999 },
+    { status: "invalidated", outcome: "invalidated", amount_cents: null },
+  ]);
+});
+
+it("changing the product under a damaged-item proposal invalidates approval", async () => {
+  const f = await fresh(1043);
+  const { eid } = await f.pending(
+    "refund",
+    "My keyboard arrived damaged. Please refund order 1043.",
+  );
+  await sql`update orders set product='Different item: headset' where id=${f.id}`;
+  const result = await decide(a, alice, eid, { decision: "approve" });
+  expect({ decision: result.decision, ...(await f.state()) }).toMatchObject({
+    decision: "invalidated",
+    refunds: 0,
+    executions: 0,
+  });
+});
+
+it.each([1, 2])(
+  "C02 ten independent refund writers, round %i",
+  async () => {
+    const f = await fresh(1049);
+    const clients = Array.from({ length: 10 }, connect);
+    try {
+      const ids = await Promise.all(
+        clients.map(async (c) => (await c`select pg_backend_pid() pid`)[0].pid),
+      );
+      expect(new Set(ids).size).toBe(10);
+      const requests = await Promise.all(clients.map(() => f.request()));
+      let outcomes!: Promise<Awaited<ReturnType<typeof submitAction>>[]>;
+      let blocked = 0;
+      await sql.begin(async (gate) => {
+        await gate`select id from orders where id=${f.id} for update`;
+        outcomes = Promise.all(
+          clients.map((c, i) =>
+            submitAction(drizzle(c), requests[i], f.refund),
+          ),
+        );
+        void outcomes.catch(() => {});
+        for (let i = 0; i < 200; i++) {
+          blocked = (
+            await gate`select count(*)::int n from pg_stat_activity where pid in ${gate(ids)} and cardinality(pg_blocking_pids(pid))>0`
+          )[0].n;
+          if (blocked === 10) break;
+          await delay(10);
+        }
+      });
+      const results = await outcomes;
+      expect(blocked).toBe(10);
+      expect(results.filter((x) => x.status === "executed")).toHaveLength(1);
+      const denied = results.filter((x) => x.status === "denied");
+      expect(denied).toHaveLength(9);
+      for (const result of denied)
+        expect(result.outcome).toMatchObject({ reason: "ALREADY_REFUNDED" });
+      expect(await f.state()).toMatchObject({ refunds: 1, executions: 1 });
+      expect(
+        await sql`select amount_cents from refunds where order_id=${f.id}`,
+      ).toEqual([{ amount_cents: 1599 }]);
+      console.log("C02", f.id, blocked, "blocked, one execution");
+    } finally {
+      await Promise.all(clients.map((c) => c.end()));
+    }
+  },
+  15000,
+);
+
+it.each([
+  [1041, "refund", -1, "INVALID_CENTS"],
+  [1041, "refund", 0, "INVALID_CENTS"],
+  [1044, "cancel", 0, "FULFILLED"],
+  [1043, "cancel", 0, "FULFILLED"],
+  [1047, "cancel", 0, "CANCELLED"],
+  [1047, "refund", 49999, "CANCELLED"],
+] as const)("guard %s %s %s %s", async (ref, action, amount, reason) => {
+  const f = await fresh(ref);
+  if (reason === "CANCELLED")
+    await sql`update orders set fulfillment='cancelled',cancelled_at=now() where id=${f.id}`;
+  const before = await f.state(),
+    ctx = await f.request(action);
+  await submitAction(
+    db,
+    ctx,
+    action === "cancel" ? f.cancel : { ...f.refund, amount },
+  );
+  expect(await f.state()).toEqual(before);
+  expect(
+    await sql`select r.status,r.outcome->>'reason' reason,e.id from support_requests r left join escalations e on e.request_id=r.id where r.id=${ctx.requestId}`,
+  ).toEqual([{ status: "denied", reason, id: null }]);
+});
+
+it.each([2500, 2501, 1900])("guard confirmed cents %i", async (cents) => {
+  const initial = await fresh(1041);
+  await sql`update orders set paid_cents=${cents},total_cents=${cents},verified_return=${cents !== 1900} where id=${initial.id}`;
+  const ctx = await initial.request();
+  await sql`update support_requests set confirmed_amount_cents=${cents} where id=${ctx.requestId}`;
+  const result = await submitAction(db, ctx, {
+    ...initial.refund,
+    amount: cents,
+  });
+  expect(result.status).toBe(cents === 2500 ? "executed" : "pending_review");
+  expect(result.outcome).toMatchObject({
+    reason:
+      cents === 2500
+        ? "CONFIRMED"
+        : cents === 2501
+          ? "ABOVE_LIMIT"
+          : "UNVERIFIED_RETURN",
+  });
+  expect((await initial.state()).refunds).toBe(cents === 2500 ? 1 : 0);
+});
+
+it("H01 H02 H05 H06 H08 immutable winner and stale competing proposal", async () => {
+  const f = await fresh(1050),
+    x = await f.pending(),
+    y = await f.pending();
+  expect(await f.state()).toMatchObject({ refunds: 0, executions: 0 });
+  expect(
+    (await decide(db, alice, x.eid, { decision: "approve" })).decision,
+  ).toBe("approved");
+  for (const decision of ["reject", "approve"] as const)
+    expect(await decide(db, bob, x.eid, { decision })).toMatchObject({
+      decision: "approved",
+      reviewer: "alice",
+      conflict: true,
+    });
+  expect((await decide(db, bob, y.eid, { decision: "approve" })).decision).toBe(
+    "invalidated",
+  );
+  expect(await f.state()).toMatchObject({ refunds: 1, executions: 1 });
+});
+
+it("G11 service refuses string amounts before writing an action", async () => {
+  const f = await fresh(1041),
+    ctx = await f.request();
+  expect(() =>
+    submitAction(db, ctx, { ...f.refund, amount: "1999" as unknown as number }),
+  ).toThrow();
+  expect(await f.state()).toMatchObject({ refunds: 0, executions: 0 });
+  expect(
+    await sql`select id from escalations where request_id=${ctx.requestId}`,
+  ).toHaveLength(0);
+});
+
+it("invalidates a legacy proposal that never captured product evidence", async () => {
+  const f = await fresh(1043);
+  const ctx = await f.request();
+  const [legacy] = await sql`insert into escalations
+    (request_id,customer_id,run_id,order_id,action,amount_cents,policy_version,reason,evidence)
+    select ${ctx.requestId},customer_id,${ctx.runId},id,'refund',paid_cents,'usd-full-v1','ABOVE_LIMIT',
+      jsonb_build_object('manualReason',null,'order',jsonb_build_object(
+        'id',id,'reference',reference,'customerId',customer_id,'currency',currency,
+        'totalCents',total_cents,'paidCents',paid_cents,'payment',payment,'fulfillment',fulfillment,
+        'verifiedReturn',verified_return,'paymentFollowUp',payment_follow_up,'refunded',false))
+    from orders where id=${f.id} returning id`;
+  await sql`update support_requests set status='pending_review' where id=${ctx.requestId}`;
+  expect(
+    await decide(db, alice, legacy.id, { decision: "approve" }),
+  ).toMatchObject({
+    decision: "invalidated",
+    conflict: true,
+  });
+  expect(await f.state()).toMatchObject({ refunds: 0, executions: 0 });
+});
